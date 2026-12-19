@@ -1,13 +1,22 @@
 const STORAGE_URL_KEY = 'slidemotion_worker_url';
 const STORAGE_KEY_KEY = 'slidemotion_worker_api_key';
 
+// Active Windows PowerPoint worker tunnel (overrides legacy static Render URL until updated in Settings or replaced here)
+const WINDOWS_POWERPOINT_URL = 'https://accomplished-impose-sheet-fcc.trycloudflare.com';
+const LEGACY_STATIC_HOST = 'ppt-to-video-web.onrender.com';
+
 export function getDefaultWorkerUrl() {
   const envUrl = import.meta.env.VITE_API_URL || '';
   if (typeof window !== 'undefined') {
     const saved = window.localStorage.getItem(STORAGE_URL_KEY);
-    if (saved) return normalizeBaseUrl(saved);
+    if (saved && !saved.includes(LEGACY_STATIC_HOST)) {
+      return normalizeBaseUrl(saved);
+    }
   }
-  return normalizeBaseUrl(envUrl || 'http://localhost:8000');
+  if (envUrl && !envUrl.includes(LEGACY_STATIC_HOST)) {
+    return normalizeBaseUrl(envUrl);
+  }
+  return normalizeBaseUrl(WINDOWS_POWERPOINT_URL || envUrl || 'http://localhost:8000');
 }
 
 export function getSavedApiKey() {
