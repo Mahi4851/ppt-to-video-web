@@ -1,0 +1,19 @@
+services:
+  - type: web
+    name: slidemotion-ppt-backend
+    runtime: docker
+    rootDir: backend
+    dockerfilePath: ./Dockerfile
+    plan: free
+    healthCheckPath: /api/health
+    envVars:
+      - key: CONVERTER_ENGINE
+        value: libreoffice
+      - key: ALLOWED_ORIGINS
+        value: "*"
+      - key: MAX_FILE_SIZE_MB
+        value: "100"
+      - key: JOB_TTL_SECONDS
+        value: "3600"
+      - key: JOBS_DIR
+        value: /tmp/jobs_data

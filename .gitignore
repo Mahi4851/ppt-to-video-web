@@ -1,0 +1,25 @@
+# Python
+backend/.venv/
+backend/jobs_data/
+backend/__pycache__/
+**/__pycache__/
+*.py[cod]
+*.egg-info/
+
+# Environment & secrets
+.env
+.env.local
+backend/.env
+frontend/.env
+frontend/.env.local
+
+# Node / Frontend
+frontend/node_modules/
+frontend/dist/
+node_modules/
+dist/
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+*.log

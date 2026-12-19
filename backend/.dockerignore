@@ -1,0 +1,6 @@
+.venv
+jobs_data
+__pycache__
+*.pyc
+.env
+start_worker.bat
