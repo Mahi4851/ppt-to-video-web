@@ -37,7 +37,8 @@ from ppt_converter import (
     sanitize_filename_stem,
 )
 
-load_dotenv()
+BACKEND_DIR = Path(__file__).resolve().parent
+load_dotenv(BACKEND_DIR / ".env")
 
 CONVERTER_ENGINE = os.getenv("CONVERTER_ENGINE", "auto").strip().lower()
 WORKER_API_KEY = os.getenv("WORKER_API_KEY", "").strip()
@@ -47,7 +48,8 @@ MAX_FILE_SIZE_BYTES = MAX_FILE_SIZE_MB * 1024 * 1024
 JOB_TTL_SECONDS = int(os.getenv("JOB_TTL_SECONDS", "7200"))
 HOST = os.getenv("HOST", "0.0.0.0")
 PORT = int(os.getenv("PORT", "8000"))
-JOBS_DIR = Path(os.getenv("JOBS_DIR", "jobs_data")).resolve()
+_jobs_dir_raw = Path(os.getenv("JOBS_DIR", "jobs_data"))
+JOBS_DIR = (_jobs_dir_raw if _jobs_dir_raw.is_absolute() else BACKEND_DIR / _jobs_dir_raw).resolve()
 JOBS_DIR.mkdir(parents=True, exist_ok=True)
 
 ALLOWED_EXTENSIONS = {".pptx", ".ppt"}

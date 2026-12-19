@@ -88,8 +88,17 @@ def check_powerpoint_environment() -> dict:
     return info
 
 
-def _com_retry(fn: Callable[[], T], retries: int = 60, delay: float = 0.5) -> T:
-    """Retry a PowerPoint COM call when Office responds with RPC_E_CALL_REJECTED."""
+def _com_retry(
+    fn: Callable[[], T],
+    retries: int = 80,
+    delay: float = 0.5,
+    retry_attr_error: bool = True,
+) -> T:
+    """
+    Retry a PowerPoint COM call when Office responds with RPC_E_CALL_REJECTED
+    or when pywin32 dynamic dispatch wraps that busy rejection as AttributeError
+    (e.g. `AttributeError: Open.CreateVideoStatus`).
+    """
     import pythoncom
     import pywintypes
 
@@ -102,14 +111,44 @@ def _com_retry(fn: Callable[[], T], retries: int = 60, delay: float = 0.5) -> T:
             if hresult not in RETRYABLE_COM_HRESULTS or attempt == retries - 1:
                 raise
             last_err = exc
-            try:
-                pythoncom.PumpWaitingMessages()
-            except Exception:
-                pass
-            time.sleep(delay)
+        except AttributeError as exc:
+            if not retry_attr_error or attempt == retries - 1:
+                raise
+            last_err = exc
+        try:
+            pythoncom.PumpWaitingMessages()
+        except Exception:
+            pass
+        time.sleep(delay)
     if last_err:
         raise last_err
     raise RuntimeError("COM call failed after retries.")
+
+
+def _get_video_status_safe(presentation, slide_output: str, last_size: int, stable_ticks: int) -> tuple[Optional[int], int, int]:
+    """
+    Poll presentation.CreateVideoStatus safely.
+    Returns (status_or_none, current_file_size, new_stable_ticks).
+    If PowerPoint temporarily rejects GetIDsOfNames('CreateVideoStatus'), falls
+    back to monitoring whether the MP4 output file size has stopped growing.
+    """
+    import pythoncom
+
+    try:
+        status = int(_com_retry(lambda: presentation.CreateVideoStatus, retries=10, delay=0.4))
+        cur_size = os.path.getsize(slide_output) if os.path.exists(slide_output) else 0
+        return status, cur_size, 0
+    except Exception:
+        try:
+            pythoncom.PumpWaitingMessages()
+        except Exception:
+            pass
+        cur_size = os.path.getsize(slide_output) if os.path.exists(slide_output) else 0
+        if cur_size > 0 and cur_size == last_size:
+            stable_ticks += 1
+        else:
+            stable_ticks = 0
+        return None, cur_size, stable_ticks
 
 
 def export_slides_with_powerpoint(
@@ -283,19 +322,33 @@ def export_slides_with_powerpoint(
             # Give PowerPoint a moment to transition from None -> Queued/InProgress
             time.sleep(2.0)
             wait_seconds = 0
-            status = int(_com_retry(lambda: presentation.CreateVideoStatus))
+            last_size = 0
+            stable_ticks = 0
+            status, last_size, stable_ticks = _get_video_status_safe(
+                presentation, slide_output, last_size, stable_ticks
+            )
 
-            # Wait while Queued (2) OR InProgress (1).
-            while status in (PP_MEDIA_TASK_STATUS_IN_PROGRESS, PP_MEDIA_TASK_STATUS_QUEUED):
+            # Wait while Queued (2), InProgress (1), or status lookup temporarily busy (None).
+            while status in (PP_MEDIA_TASK_STATUS_IN_PROGRESS, PP_MEDIA_TASK_STATUS_QUEUED, None):
                 if is_cancelled and is_cancelled():
                     raise ConversionCancelledError("Job cancelled by user.")
+
+                if status is None and stable_ticks >= 4 and last_size > 0:
+                    # File exists and stopped growing for ~4+ poll cycles — treat as done.
+                    status = PP_MEDIA_TASK_STATUS_DONE
+                    break
 
                 if wait_seconds >= options.max_wait_seconds_per_slide:
                     raise TimeoutError(
                         f"Timed out exporting Slide {i} after {options.max_wait_seconds_per_slide}s."
                     )
 
-                label = "Queued" if status == PP_MEDIA_TASK_STATUS_QUEUED else "Rendering animations & video"
+                if status == PP_MEDIA_TASK_STATUS_QUEUED:
+                    label = "Queued"
+                elif status is None:
+                    label = "Exporting (PowerPoint busy)"
+                else:
+                    label = "Rendering animations & video"
                 if on_slide_progress:
                     on_slide_progress(
                         i,
@@ -308,7 +361,9 @@ def export_slides_with_powerpoint(
                     pythoncom.PumpWaitingMessages()
                 except Exception:
                     pass
-                status = int(_com_retry(lambda: presentation.CreateVideoStatus))
+                status, last_size, stable_ticks = _get_video_status_safe(
+                    presentation, slide_output, last_size, stable_ticks
+                )
 
             if status == PP_MEDIA_TASK_STATUS_FAILED:
                 raise RuntimeError(f"PowerPoint failed to export Slide {i} (CreateVideoStatus=4).")
