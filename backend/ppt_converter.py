@@ -15,7 +15,7 @@ import re
 import time
 import zipfile
 from dataclasses import dataclass
-from typing import Callable, Optional
+from typing import Callable, Optional, TypeVar
 
 # PowerPoint PpMediaTaskStatus enum values
 PP_MEDIA_TASK_STATUS_NONE = 0
@@ -26,6 +26,13 @@ PP_MEDIA_TASK_STATUS_FAILED = 4
 
 # PowerPoint PpAlertLevel enum value
 PP_ALERTS_NONE = 1
+
+# Transient COM busy HRESULTs returned while PowerPoint is initializing/rendering
+RPC_E_CALL_REJECTED = -2147418111
+RPC_E_SERVERCALL_RETRYLATER = -2147417846
+RETRYABLE_COM_HRESULTS = {RPC_E_CALL_REJECTED, RPC_E_SERVERCALL_RETRYLATER}
+
+T = TypeVar("T")
 
 
 class ConversionCancelledError(Exception):
@@ -81,6 +88,30 @@ def check_powerpoint_environment() -> dict:
     return info
 
 
+def _com_retry(fn: Callable[[], T], retries: int = 60, delay: float = 0.5) -> T:
+    """Retry a PowerPoint COM call when Office responds with RPC_E_CALL_REJECTED."""
+    import pythoncom
+    import pywintypes
+
+    last_err: Optional[Exception] = None
+    for attempt in range(retries):
+        try:
+            return fn()
+        except pywintypes.com_error as exc:
+            hresult = exc.args[0] if exc.args else None
+            if hresult not in RETRYABLE_COM_HRESULTS or attempt == retries - 1:
+                raise
+            last_err = exc
+            try:
+                pythoncom.PumpWaitingMessages()
+            except Exception:
+                pass
+            time.sleep(delay)
+    if last_err:
+        raise last_err
+    raise RuntimeError("COM call failed after retries.")
+
+
 def export_slides_with_powerpoint(
     ppt_file_path: str,
     output_dir: str,
@@ -131,23 +162,43 @@ def export_slides_with_powerpoint(
         # PowerPoint CreateVideo requires a visible window context for reliable
         # rendering of animations and transitions.
         try:
-            powerpoint.Visible = 1
+            _com_retry(lambda: setattr(powerpoint, "Visible", 1), retries=20, delay=0.4)
         except Exception:
             pass
 
         try:
-            powerpoint.DisplayAlerts = PP_ALERTS_NONE
+            _com_retry(lambda: setattr(powerpoint, "DisplayAlerts", PP_ALERTS_NONE), retries=20, delay=0.4)
         except Exception:
             pass
 
-        presentation = powerpoint.Presentations.Open(
-            abs_ppt_path,
-            ReadOnly=True,
-            Untitled=False,
-            WithWindow=False,
+        # Wait briefly for PowerPoint startup message pump to settle
+        time.sleep(0.8)
+        try:
+            pythoncom.PumpWaitingMessages()
+        except Exception:
+            pass
+
+        # Open disposable temp copy read/write (ReadOnly=True can trigger COM rejections
+        # when modifying SlideShowTransition.Hidden / AdvanceTime on some Office builds).
+        presentation = _com_retry(
+            lambda: powerpoint.Presentations.Open(
+                abs_ppt_path,
+                ReadOnly=False,
+                Untitled=False,
+                WithWindow=False,
+            ),
+            retries=40,
+            delay=0.5,
         )
 
-        total_slides = int(presentation.Slides.Count)
+        # Allow PowerPoint a moment to finish loading slide assets/fonts
+        time.sleep(0.8)
+        try:
+            pythoncom.PumpWaitingMessages()
+        except Exception:
+            pass
+
+        total_slides = int(_com_retry(lambda: presentation.Slides.Count))
         if total_slides <= 0:
             raise ValueError("The uploaded presentation contains no slides.")
 
@@ -157,27 +208,47 @@ def export_slides_with_powerpoint(
         min_dur = max(1.0, float(options.min_duration))
         default_dur_int = max(1, int(round(min_dur)))
 
-        # Track original Hidden flags so we can leave state clean
-        original_hidden = {}
+        # Track original Hidden flags so we can restore them cleanly
+        original_hidden: dict[int, bool] = {}
         for j in range(1, total_slides + 1):
-            original_hidden[j] = bool(presentation.Slides(j).SlideShowTransition.Hidden)
+            original_hidden[j] = bool(
+                _com_retry(lambda idx=j: presentation.Slides(idx).SlideShowTransition.Hidden)
+            )
 
         for i in range(1, total_slides + 1):
             if is_cancelled and is_cancelled():
                 raise ConversionCancelledError("Job cancelled by user.")
 
-            # Skip slides that were originally hidden? No — match original script:
-            # hide every slide except slide i so CreateVideo renders slide i only.
+            # Hide every slide except slide i so CreateVideo renders slide i only
+            # (exact same behavior as the original desktop script).
             for j in range(1, total_slides + 1):
-                presentation.Slides(j).SlideShowTransition.Hidden = j != i
+                should_hide = j != i
+                _com_retry(
+                    lambda idx=j, hide=should_hide: setattr(
+                        presentation.Slides(idx).SlideShowTransition, "Hidden", hide
+                    )
+                )
 
-            slide = presentation.Slides(i)
-            transition = slide.SlideShowTransition
-            current_dur = float(transition.AdvanceTime) if transition.AdvanceOnTime else 0.0
+            advance_on_time = bool(
+                _com_retry(lambda idx=i: presentation.Slides(idx).SlideShowTransition.AdvanceOnTime)
+            )
+            current_dur = (
+                float(_com_retry(lambda idx=i: presentation.Slides(idx).SlideShowTransition.AdvanceTime))
+                if advance_on_time
+                else 0.0
+            )
 
             if current_dur < min_dur:
-                transition.AdvanceOnTime = True
-                transition.AdvanceTime = min_dur
+                _com_retry(
+                    lambda idx=i: setattr(
+                        presentation.Slides(idx).SlideShowTransition, "AdvanceOnTime", True
+                    )
+                )
+                _com_retry(
+                    lambda idx=i, dur=min_dur: setattr(
+                        presentation.Slides(idx).SlideShowTransition, "AdvanceTime", dur
+                    )
+                )
                 effective_dur = min_dur
             else:
                 effective_dur = current_dur
@@ -196,22 +267,25 @@ def export_slides_with_powerpoint(
             # Exact native PowerPoint export:
             # CreateVideo(FileName, UseTimingsAndNarrations=-1, DefaultSlideDuration,
             #             VertResolution, FramesPerSecond, Quality)
-            presentation.CreateVideo(
-                slide_output,
-                -1,
-                default_dur_int,
-                int(options.resolution),
-                int(options.fps),
-                int(options.quality),
+            _com_retry(
+                lambda out=slide_output: presentation.CreateVideo(
+                    out,
+                    -1,
+                    default_dur_int,
+                    int(options.resolution),
+                    int(options.fps),
+                    int(options.quality),
+                ),
+                retries=60,
+                delay=0.5,
             )
 
             # Give PowerPoint a moment to transition from None -> Queued/InProgress
-            time.sleep(1.5)
+            time.sleep(2.0)
             wait_seconds = 0
-            status = int(presentation.CreateVideoStatus)
+            status = int(_com_retry(lambda: presentation.CreateVideoStatus))
 
             # Wait while Queued (2) OR InProgress (1).
-            # Fixes a bug in the original script that only checked status == 1.
             while status in (PP_MEDIA_TASK_STATUS_IN_PROGRESS, PP_MEDIA_TASK_STATUS_QUEUED):
                 if is_cancelled and is_cancelled():
                     raise ConversionCancelledError("Job cancelled by user.")
@@ -230,13 +304,17 @@ def export_slides_with_powerpoint(
                     )
                 time.sleep(1)
                 wait_seconds += 1
-                status = int(presentation.CreateVideoStatus)
+                try:
+                    pythoncom.PumpWaitingMessages()
+                except Exception:
+                    pass
+                status = int(_com_retry(lambda: presentation.CreateVideoStatus))
 
             if status == PP_MEDIA_TASK_STATUS_FAILED:
                 raise RuntimeError(f"PowerPoint failed to export Slide {i} (CreateVideoStatus=4).")
 
             # Brief wait for filesystem flush after status reaches Done
-            for _ in range(10):
+            for _ in range(15):
                 if os.path.exists(slide_output) and os.path.getsize(slide_output) > 0:
                     break
                 time.sleep(0.5)
@@ -259,12 +337,17 @@ def export_slides_with_powerpoint(
         # Restore original Hidden flags before closing
         for j in range(1, total_slides + 1):
             try:
-                presentation.Slides(j).SlideShowTransition.Hidden = original_hidden[j]
+                _com_retry(
+                    lambda idx=j, hide=original_hidden[j]: setattr(
+                        presentation.Slides(idx).SlideShowTransition, "Hidden", hide
+                    ),
+                    retries=10,
+                    delay=0.2,
+                )
             except Exception:
                 pass
 
-        # Create ZIP archive containing all MP4 files.
-        # Use ZIP_STORED because MP4 is already compressed — much faster & lower CPU.
+        # Create ZIP archive containing all MP4 files (ZIP_STORED for fast MP4 packaging).
         if on_slide_progress:
             on_slide_progress(total_slides, total_slides, "Packaging all videos into ZIP archive...")
 
@@ -278,20 +361,22 @@ def export_slides_with_powerpoint(
     finally:
         if presentation is not None:
             try:
-                presentation.Saved = True
+                _com_retry(lambda: setattr(presentation, "Saved", True), retries=10, delay=0.2)
             except Exception:
                 pass
             try:
-                presentation.Close()
+                _com_retry(lambda: presentation.Close(), retries=15, delay=0.3)
             except Exception:
                 pass
             del presentation
 
         if powerpoint is not None:
             try:
-                should_quit = created_new_instance or int(powerpoint.Presentations.Count) == 0
+                should_quit = created_new_instance or int(
+                    _com_retry(lambda: powerpoint.Presentations.Count, retries=10, delay=0.2)
+                ) == 0
                 if should_quit:
-                    powerpoint.Quit()
+                    _com_retry(lambda: powerpoint.Quit(), retries=10, delay=0.2)
             except Exception:
                 pass
             del powerpoint
