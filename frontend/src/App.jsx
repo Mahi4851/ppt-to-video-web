@@ -556,7 +556,7 @@ export default function App() {
         <div className="convert-footer">
           <span className="helper-note">
             <Server size={15} />
-            Direct upload to conversion server (bypasses Vercel 4.5 MB limit)
+            Supports large presentations up to {health.data?.max_file_size_mb || 200} MB
           </span>
 
           <button
