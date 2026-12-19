@@ -114,15 +114,42 @@ export default function App() {
     if (!['queued', 'processing'].includes(job.status)) return undefined;
 
     let cancelled = false;
+    let consecutiveErrors = 0;
+
     const poll = async () => {
       try {
         const updated = await fetchJobStatus(workerUrl, apiKey, job.id);
+        consecutiveErrors = 0;
         if (!cancelled) {
           setJob(updated);
         }
       } catch (err) {
-        if (!cancelled) {
+        if (cancelled) return;
+        consecutiveErrors += 1;
+
+        if (err.status === 404) {
+          cancelled = true;
+          window.clearInterval(interval);
+          const msg =
+            'The conversion server restarted or the job expired (common on free cloud tiers with large decks). Please try again or try 720p / fewer slides.';
+          setError(msg);
+          setJob((prev) =>
+            prev
+              ? { ...prev, status: 'failed', error: msg, message: 'Conversion interrupted.' }
+              : prev
+          );
+          return;
+        }
+
+        if (consecutiveErrors >= 5) {
+          cancelled = true;
+          window.clearInterval(interval);
           setError(err.message);
+          setJob((prev) =>
+            prev
+              ? { ...prev, status: 'failed', error: err.message, message: 'Lost connection to server.' }
+              : prev
+          );
         }
       }
     };

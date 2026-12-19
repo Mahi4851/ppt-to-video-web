@@ -1,8 +1,13 @@
 """
-Cloud Linux PPTX-to-Video converter using LibreOffice + Poppler (pdftoppm) + FFmpeg.
+Cloud Linux PPTX-to-Video converter using LibreOffice + Poppler + FFmpeg.
 
-Allows public cloud deployment (Render, Railway, Fly.io, Google Cloud Run, etc.)
-with zero local setup required for visitors.
+Optimized for low-memory cloud containers (such as Render Free Tier: 512 MB RAM,
+0.1 CPU):
+- Renders ONE slide PNG at a time using `pdfinfo` + `pdftoppm -f i -l i -singlefile`
+  and immediately deletes the PNG after encoding so peak RAM/disk stays tiny.
+- Encodes static slides with `-framerate 1` input + `-r <fps>` output,
+  `-preset ultrafast -tune stillimage -threads 1`, and minimal x264 lookahead
+  buffers so FFmpeg uses <100 MB RAM and finishes many times faster.
 
 Note: Unlike native Microsoft PowerPoint COM automation on Windows, LibreOffice
 renders each slide statically (text, images, charts, tables, layout) and does
@@ -11,6 +16,7 @@ not preserve PowerPoint animations, transitions, or embedded audio/video.
 
 from __future__ import annotations
 
+import gc
 import glob
 import os
 import re
@@ -63,15 +69,91 @@ def check_libreoffice_environment() -> dict:
     }
 
 
+def _quality_to_crf(quality: int) -> int:
+    """Map UI quality (1..100) to x264 CRF (34..20, lower is sharper)."""
+    q = max(1, min(100, int(quality)))
+    return int(round(34 - ((q - 1) / 99.0) * 14))
+
+
+def _get_pdf_page_count(pdf_path: str) -> Optional[int]:
+    """Read total page count from PDF using `pdfinfo` without rendering images."""
+    pdfinfo = _find_binary(["pdfinfo"])
+    if not pdfinfo:
+        return None
+    try:
+        res = subprocess.run([pdfinfo, pdf_path], capture_output=True, text=True, timeout=30)
+        if res.returncode == 0:
+            match = re.search(r"^Pages:\s*(\d+)", res.stdout, re.MULTILINE)
+            if match:
+                return int(match.group(1))
+    except Exception:
+        return None
+    return None
+
+
+def _encode_png_to_mp4(
+    ffmpeg: str,
+    png_path: str,
+    slide_output: str,
+    width: int,
+    height: int,
+    fps: int,
+    duration: float,
+    crf: int,
+    timeout_sec: int,
+) -> None:
+    """
+    Encode a single static PNG into an exact HD MP4 using low-RAM, fast x264 settings.
+    Reading the PNG at `-framerate 1` means FFmpeg decodes/scales only ~`duration`
+    frames instead of `duration * fps` frames, then duplicates cleanly to output `-r fps`.
+    """
+    vf = (
+        f"scale={width}:{height}:force_original_aspect_ratio=decrease,"
+        f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:black,"
+        "format=yuv420p"
+    )
+    ffmpeg_cmd = [
+        ffmpeg,
+        "-y",
+        "-loglevel",
+        "error",
+        "-framerate",
+        "1",
+        "-loop",
+        "1",
+        "-i",
+        png_path,
+        "-t",
+        f"{duration:.2f}",
+        "-vf",
+        vf,
+        "-r",
+        str(fps),
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-tune",
+        "stillimage",
+        "-crf",
+        str(crf),
+        "-threads",
+        "1",
+        "-x264-params",
+        "rc-lookahead=0:ref=1:bframes=0",
+        "-movflags",
+        "+faststart",
+        "-an",
+        slide_output,
+    ]
+    res = subprocess.run(ffmpeg_cmd, capture_output=True, text=True, timeout=timeout_sec)
+    if res.returncode != 0:
+        raise RuntimeError(f"FFmpeg failed: {res.stderr.strip()[-400:]}")
+
+
 def _slide_sort_key(path: str) -> int:
     match = re.search(r"(\d+)\.png$", os.path.basename(path))
     return int(match.group(1)) if match else 0
-
-
-def _quality_to_crf(quality: int) -> int:
-    """Map UI quality (1..100) to x264 CRF (32..18, lower is sharper)."""
-    q = max(1, min(100, int(quality)))
-    return int(round(32 - ((q - 1) / 99.0) * 14))
 
 
 def export_slides_with_libreoffice(
@@ -85,7 +167,7 @@ def export_slides_with_libreoffice(
     is_cancelled: Optional[Callable[[], bool]] = None,
 ) -> list[dict]:
     """
-    Convert PPTX/PPT slides to static HD MP4 videos on Linux/cloud hosts.
+    Convert PPTX/PPT slides to static HD MP4 videos on Linux/cloud hosts with minimal RAM.
     """
     soffice = _find_binary(["soffice", "libreoffice"])
     pdftoppm = _find_binary(["pdftoppm"])
@@ -106,7 +188,7 @@ def export_slides_with_libreoffice(
     fps = int(options.fps)
     duration = max(1.0, float(options.min_duration))
     crf = _quality_to_crf(options.quality)
-    dpi = 220 if height >= 2160 else 150
+    scale_to = max(width, height)
 
     exported_slides: list[dict] = []
 
@@ -124,6 +206,8 @@ def export_slides_with_libreoffice(
         pdf_cmd = [
             soffice,
             "--headless",
+            "--norestore",
+            "--nolockcheck",
             f"-env:UserInstallation=file://{lo_profile_dir}",
             "--convert-to",
             "pdf",
@@ -133,102 +217,158 @@ def export_slides_with_libreoffice(
         ]
         res = subprocess.run(pdf_cmd, capture_output=True, text=True, timeout=300)
         if res.returncode != 0:
-            raise RuntimeError(f"LibreOffice PDF conversion failed: {res.stderr.strip() or res.stdout.strip()}")
+            raise RuntimeError(
+                f"LibreOffice PDF conversion failed: {res.stderr.strip() or res.stdout.strip()}"
+            )
 
         pdf_candidates = glob.glob(os.path.join(work_dir, "*.pdf"))
         if not pdf_candidates:
             raise RuntimeError("LibreOffice did not produce a PDF file.")
         pdf_path = pdf_candidates[0]
 
+        # Clean up LibreOffice profile immediately to free RAM/disk
+        shutil.rmtree(lo_profile_dir, ignore_errors=True)
+        gc.collect()
+
         if is_cancelled and is_cancelled():
             raise ConversionCancelledError("Job cancelled by user.")
 
-        if on_slide_progress:
-            on_slide_progress(0, 0, "Rendering slides to high-resolution images...")
+        # Step 2: Determine total page count so we can render ONE slide PNG at a time
+        page_count = _get_pdf_page_count(pdf_path)
 
-        # Step 2: PDF -> PNG per slide via pdftoppm
-        png_prefix = os.path.join(work_dir, "slide")
-        img_cmd = [pdftoppm, "-png", "-r", str(dpi), pdf_path, png_prefix]
-        res = subprocess.run(img_cmd, capture_output=True, text=True, timeout=300)
-        if res.returncode != 0:
-            raise RuntimeError(f"Slide image rendering failed: {res.stderr.strip() or res.stdout.strip()}")
+        if page_count and page_count > 0:
+            total_slides = page_count
+            if on_start:
+                on_start(total_slides)
 
-        png_files = sorted(glob.glob(os.path.join(work_dir, "slide-*.png")), key=_slide_sort_key)
-        if not png_files:
-            raise RuntimeError("No slides were rendered from the presentation.")
+            for idx in range(1, total_slides + 1):
+                if is_cancelled and is_cancelled():
+                    raise ConversionCancelledError("Job cancelled by user.")
 
-        total_slides = len(png_files)
-        if on_start:
-            on_start(total_slides)
+                if on_slide_progress:
+                    on_slide_progress(
+                        idx,
+                        total_slides,
+                        f"Slide {idx}/{total_slides}: Rendering & encoding {height}p {fps} FPS MP4 ({duration:g}s)...",
+                    )
 
-        # Step 3: Encode each PNG into an exact HD MP4 using FFmpeg
-        vf = (
-            f"scale={width}:{height}:force_original_aspect_ratio=decrease,"
-            f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:black,"
-            "format=yuv420p"
-        )
+                png_prefix = os.path.join(work_dir, f"slide_{idx}")
+                png_path = f"{png_prefix}.png"
+                img_cmd = [
+                    pdftoppm,
+                    "-png",
+                    "-scale-to",
+                    str(scale_to),
+                    "-f",
+                    str(idx),
+                    "-l",
+                    str(idx),
+                    "-singlefile",
+                    pdf_path,
+                    png_prefix,
+                ]
+                res = subprocess.run(img_cmd, capture_output=True, text=True, timeout=120)
+                if res.returncode != 0 or not os.path.exists(png_path):
+                    raise RuntimeError(
+                        f"Failed to render Slide {idx} image: {res.stderr.strip() or 'no output'}"
+                    )
 
-        for idx, png_path in enumerate(png_files, start=1):
-            if is_cancelled and is_cancelled():
-                raise ConversionCancelledError("Job cancelled by user.")
+                slide_filename = f"Slide_{idx}.mp4"
+                slide_output = os.path.join(abs_output_dir, slide_filename)
+                try:
+                    _encode_png_to_mp4(
+                        ffmpeg=ffmpeg,
+                        png_path=png_path,
+                        slide_output=slide_output,
+                        width=width,
+                        height=height,
+                        fps=fps,
+                        duration=duration,
+                        crf=crf,
+                        timeout_sec=options.max_wait_seconds_per_slide,
+                    )
+                finally:
+                    # Immediately remove temporary PNG to keep memory/disk minimal
+                    try:
+                        if os.path.exists(png_path):
+                            os.remove(png_path)
+                    except OSError:
+                        pass
 
-            slide_filename = f"Slide_{idx}.mp4"
-            slide_output = os.path.join(abs_output_dir, slide_filename)
+                if not os.path.exists(slide_output) or os.path.getsize(slide_output) == 0:
+                    raise RuntimeError(f"FFmpeg did not create {slide_filename}.")
 
+                slide_info = {
+                    "index": idx,
+                    "filename": slide_filename,
+                    "duration": round(duration, 2),
+                    "size_bytes": os.path.getsize(slide_output),
+                }
+                exported_slides.append(slide_info)
+                if on_slide_done:
+                    on_slide_done(slide_info)
+                gc.collect()
+        else:
+            # Fallback if pdfinfo is unavailable
             if on_slide_progress:
-                on_slide_progress(
-                    idx,
-                    total_slides,
-                    f"Slide {idx}/{total_slides}: Encoding {height}p {fps} FPS MP4 ({duration:g}s)...",
-                )
-
-            ffmpeg_cmd = [
-                ffmpeg,
-                "-y",
-                "-loop",
-                "1",
-                "-i",
-                png_path,
-                "-t",
-                f"{duration:.2f}",
-                "-r",
-                str(fps),
-                "-vf",
-                vf,
-                "-c:v",
-                "libx264",
-                "-preset",
-                "veryfast",
-                "-crf",
-                str(crf),
-                "-movflags",
-                "+faststart",
-                "-an",
-                slide_output,
-            ]
-            res = subprocess.run(
-                ffmpeg_cmd,
-                capture_output=True,
-                text=True,
-                timeout=options.max_wait_seconds_per_slide,
-            )
+                on_slide_progress(0, 0, "Rendering slides to images...")
+            png_prefix = os.path.join(work_dir, "slide")
+            img_cmd = [pdftoppm, "-png", "-scale-to", str(scale_to), pdf_path, png_prefix]
+            res = subprocess.run(img_cmd, capture_output=True, text=True, timeout=300)
             if res.returncode != 0:
                 raise RuntimeError(
-                    f"FFmpeg failed on Slide {idx}: {res.stderr.strip()[-400:]}"
+                    f"Slide image rendering failed: {res.stderr.strip() or res.stdout.strip()}"
                 )
 
-            if not os.path.exists(slide_output) or os.path.getsize(slide_output) == 0:
-                raise RuntimeError(f"FFmpeg did not create {slide_filename}.")
+            png_files = sorted(glob.glob(os.path.join(work_dir, "slide-*.png")), key=_slide_sort_key)
+            if not png_files:
+                raise RuntimeError("No slides were rendered from the presentation.")
 
-            slide_info = {
-                "index": idx,
-                "filename": slide_filename,
-                "duration": round(duration, 2),
-                "size_bytes": os.path.getsize(slide_output),
-            }
-            exported_slides.append(slide_info)
-            if on_slide_done:
-                on_slide_done(slide_info)
+            total_slides = len(png_files)
+            if on_start:
+                on_start(total_slides)
+
+            for idx, png_path in enumerate(png_files, start=1):
+                if is_cancelled and is_cancelled():
+                    raise ConversionCancelledError("Job cancelled by user.")
+
+                slide_filename = f"Slide_{idx}.mp4"
+                slide_output = os.path.join(abs_output_dir, slide_filename)
+                if on_slide_progress:
+                    on_slide_progress(
+                        idx,
+                        total_slides,
+                        f"Slide {idx}/{total_slides}: Encoding {height}p {fps} FPS MP4 ({duration:g}s)...",
+                    )
+                try:
+                    _encode_png_to_mp4(
+                        ffmpeg=ffmpeg,
+                        png_path=png_path,
+                        slide_output=slide_output,
+                        width=width,
+                        height=height,
+                        fps=fps,
+                        duration=duration,
+                        crf=crf,
+                        timeout_sec=options.max_wait_seconds_per_slide,
+                    )
+                finally:
+                    try:
+                        if os.path.exists(png_path):
+                            os.remove(png_path)
+                    except OSError:
+                        pass
+
+                slide_info = {
+                    "index": idx,
+                    "filename": slide_filename,
+                    "duration": round(duration, 2),
+                    "size_bytes": os.path.getsize(slide_output),
+                }
+                exported_slides.append(slide_info)
+                if on_slide_done:
+                    on_slide_done(slide_info)
+                gc.collect()
 
         if on_slide_progress:
             on_slide_progress(total_slides, total_slides, "Packaging all videos into ZIP archive...")

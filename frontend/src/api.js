@@ -155,7 +155,9 @@ export async function fetchJobStatus(baseUrl, apiKey, jobId, signal) {
     payload = null;
   }
   if (!res.ok) {
-    throw new Error(payload?.detail || `Failed to fetch status (HTTP ${res.status})`);
+    const err = new Error(payload?.detail || `Failed to fetch status (HTTP ${res.status})`);
+    err.status = res.status;
+    throw err;
   }
   return payload;
 }
